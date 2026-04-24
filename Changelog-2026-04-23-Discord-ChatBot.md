@@ -1,8 +1,9 @@
 # 2026-04-23 · Discord ChatBot 接入 + 审核通知链路
 
 > 负责人：@longsizhuo
-> 关联 PR：[involutionhell-backend#18](https://github.com/InvolutionHell/involutionhell-backend/pull/18) · [InvolutionHell/ChatBot](https://github.com/InvolutionHell/ChatBot)
+> 关联 PR：[involutionhell-backend#18](https://github.com/InvolutionHell/involutionhell-backend/pull/18) · [involutionhell-backend#19](https://github.com/InvolutionHell/involutionhell-backend/pull/19) · [InvolutionHell/ChatBot](https://github.com/InvolutionHell/ChatBot)
 > 状态：**已上线**（Oracle 主站 nohup 跑，systemd 待接入）
+> 最后更新：2026-04-24（PR #19 + UX 改造 + iptables 坑）
 
 ## 一句话概述
 
@@ -149,3 +150,87 @@ Discord 用户不在 `user_accounts` 里。选项：
 - [ ] 前端 `/feed` 页面展示 `recommendation` 中的 "来自 Discord @xxx" 前缀，做为提交源标签
 - [ ] 域名黑名单机制（目前只有白名单 + AI flag 兜底，没有硬黑）
 - [ ] FLAGGED 邮件改 HTML 样式（当前纯文本）
+- [ ] 把 ChatBot 也加进 docker compose，走容器 DNS 替代 host.docker.internal + iptables hack
+
+---
+
+## 2026-04-24 补：PR #19 + UX 改造（初版上线当晚的发现）
+
+### 🔥 触发事件：@raven 发了篇 DeepSeek-V4 文章没上架
+
+群友 @raven 在 `#rookie-channel` 发了 <https://mp.weixin.qq.com/s/8bxXqS2R8Fx5-1TLDBiEDg>（DeepSeek-V4 预览版发布公告），Bot 正常收录成了 `shared_links.id=9`，但是：
+
+1. **AI 把它判成 `ad=true`** → status=FLAGGED，不上架
+2. **管理员没收到告警邮件** → 因为 webhook 链路一直默默失败
+3. **@raven 本人也没收到任何反馈** → 他以为 Bot 没工作
+
+三个独立问题一起暴露，全部在这版修完。
+
+### Bug #1：webhook 从容器内连不上宿主机 Bot
+
+**根因**：后端跑在 docker 容器里，`.env` 里写的 `COMMUNITY_ALERT_WEBHOOK_URL=http://127.0.0.1:6200/alert/flagged` —— 容器内 `127.0.0.1` 是容器自己，打不到宿主机的 ChatBot aiohttp server。
+
+`AlertWebhookClient` 日志一直在哭但被用户忽略：
+```
+WARN  c.i.b.c.service.AlertWebhookClient : alert webhook 失败（忽略）: linkId=9 error=null
+```
+
+**修复**（[PR #19](https://github.com/InvolutionHell/involutionhell-backend/pull/19)）：
+- ChatBot `cogs/alerts.py`：aiohttp 从 `127.0.0.1` 改绑 `0.0.0.0`
+- `docker-compose.yml` backend service 加 `extra_hosts: host.docker.internal:host-gateway`
+- `.env` 的 webhook URL 改成 `http://host.docker.internal:6200/alert/flagged`
+- **宿主机 iptables 允许 docker bridge → :6200**（Oracle 默认 `REJECT` 所有非白名单入站）：
+  ```bash
+  sudo iptables -I INPUT -s 172.16.0.0/12 -p tcp --dport 6200 -j ACCEPT \
+       -m comment --comment "ChatBot alert webhook from docker bridges"
+  sudo iptables-save > /etc/iptables/rules.v4
+  ```
+
+**更彻底的长期方案**：把 ChatBot 也 dockerize 加进 compose，走容器 DNS `http://chatbot:6200`，不用 host-gateway 也不用 iptables hack。留给 systemd/容器化那次重构一起做。
+
+### Bug #2：AD flag 误判率过高
+
+DeepSeek 把 "迈入百万上下文普惠时代 · 即刻体验顶级长文本记忆能力" 这类**产品发布公告**判成广告，因为 prompt 原本只说"广告、营销软文、商业推广"，范围太宽。
+
+**修复**（同 PR #19 的 `ClassificationService` prompt）：改"宁松勿严"策略，**ad 要同时满足**：
+- (a) 主体是商品 / 课程 / 服务 / 会员购买引导
+- (b) 几乎没独立内容价值
+
+并**明确给反例**：产品发布公告 / 版本更新说明 / 技术博客 / 论文宣传 / 开源项目介绍 / 新闻报道 / 个人作品集 —— 一律 false。
+
+`nsfw` / `flame` 也做了类似 soften：强调"明确涉及"才 true，理性观点分歧不算 flame。
+
+### Bug #3（UX）：提交人无感知
+
+原来群友发完链接后只能看到 Discord 原生的 URL 预览，Bot 既不 ack 也不告知结果。导致：
+- 用户以为 Bot 没工作
+- 被 FLAGGED / PENDING_MANUAL 的用户不知道要联系管理员 appeal
+- 没人愿意用 `/share` 指令因为比贴链接还没反馈
+
+**新 UX**（[ChatBot 4140f9c](https://github.com/InvolutionHell/ChatBot/commit/4140f9c)）：
+
+**Step 1 · 立即 `@user` 反馈**（< 1s）：
+```
+感谢 @xxx 大佬分享！正在过审核，通过后会上架 [内卷地狱分享库] #123
+```
+
+**Step 2 · 后台轮询** `asyncio.create_task` 每 2s 查一次 `/internal/{id}`，最多 30s：
+
+| 终态 | bot 回复 |
+|---|---|
+| APPROVED | 🎉 @user 已上架 · #123 [点此查看] |
+| PENDING_MANUAL | ⏳ @user 非白名单域名（`host`），需人工复核。长时间未过可私信管理员 🙏 |
+| FLAGGED | ⚠️ @user AI 审核认为命中敏感标签，已进入人工复核队列。如是误判可私信管理员 appeal 🙏 |
+| REJECTED | ❌ @user 被管理员拒绝，有疑问私信管理员 |
+| ARCHIVED | 📦 @user 原文已失效 |
+| 超时 | 静默不发（enrichment 通常 2-5s 搞定，30s 还没完就不打扰了） |
+
+去重、API 失败、网络异常也都有对应的友好 reply，不让用户懵。`mention_author=False` 避免连续 @ 触发手机 push spam。
+
+### 这次暴露的经验
+
+- **容器部署新 service 之前，先想清楚 "从容器内调外部服务" 的 IP 路径**。127.0.0.1 / docker bridge gateway / host.docker.internal 都不一样。
+- **宿主机 iptables 规则要持久化**（`/etc/iptables/rules.v4`），不然 Oracle 重启后 webhook 又挂。
+- **fire-and-forget webhook 的失败必须有 alert 之外的反馈路径**。这次 AlertWebhookClient 的 log 被吞了一整个下午，如果是强依赖链路而不是可选 alert，会更严重。
+- **AI 判定器的 prompt 要把反例列出来**。只说"xxx 是什么"会让模型倾向于 false-positive，补"xxx 不包括什么"立竿见影。
+- **LLM-based classifier 不应该成为硬路径**。我们的 status 流转里 FLAGGED 只是"进人工队列"不是"拒绝"，这个设计是对的——即使 AI 误判，人工审核也能救回来。这次 UX 改造给用户一条 appeal 路径是必要补充。
