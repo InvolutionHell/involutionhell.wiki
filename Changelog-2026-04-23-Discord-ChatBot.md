@@ -234,3 +234,68 @@ DeepSeek 把 "迈入百万上下文普惠时代 · 即刻体验顶级长文本�
 - **fire-and-forget webhook 的失败必须有 alert 之外的反馈路径**。这次 AlertWebhookClient 的 log 被吞了一整个下午，如果是强依赖链路而不是可选 alert，会更严重。
 - **AI 判定器的 prompt 要把反例列出来**。只说"xxx 是什么"会让模型倾向于 false-positive，补"xxx 不包括什么"立竿见影。
 - **LLM-based classifier 不应该成为硬路径**。我们的 status 流转里 FLAGGED 只是"进人工队列"不是"拒绝"，这个设计是对的——即使 AI 误判，人工审核也能救回来。这次 UX 改造给用户一条 appeal 路径是必要补充。
+
+---
+
+## 2026-04-24 再补：审核策略简化 + 屏蔽 Discord 源
+
+### Bug #4：白名单策略太保守导致 /feed 常年只 1 条
+
+`/feed` 上线后用户发现 Discord 提交的链接几乎全不见。原因：非白名单域名（`arxiv.org` / `scholar.google.com` / `bilibili.com` / `dev.to` 等）全部落到 `PENDING_MANUAL`，而管理员没人看队列。
+
+审计了一下实际数据：上线 5 天内 5 条 Discord 提交只有 1 条自动 APPROVED（mp.weixin.qq.com + AI 无 flag），其它 4 条都在审核队列躺着。
+
+**改法**（[PR #19 commit 630fd6c](https://github.com/InvolutionHell/involutionhell-backend/pull/19)）：**信任 AI 判断，干掉 PENDING_MANUAL 分支**。
+- AI 任一 flag 命中 → FLAGGED
+- AI 无 flag → APPROVED（不管域名）
+
+`DomainWhitelist` 类保留作为未来的 fast-path（可用于跳过 AI 调用省 token），当前不参与状态决策。
+
+### Bug #5：合规要求 —— 中国法律 illegal flag
+
+面向中国大陆互联网社群，必须识别违反《网络安全法》《网络信息内容生态治理规定》的内容。
+
+`ClassificationResult` 加第 4 个 flag **`illegal`**。prompt 明确列出判定标准：
+- 反对宪法 / 颠覆国家政权 / 分裂国家
+- 港独 / 台独 / 藏独 / 疆独
+- 攻击党和政府、民族仇恨
+- 邪教（法轮功等）、封建迷信
+- 赌博 / 毒品 / 淫秽 / 暴力恐怖
+- 翻墙 VPN 售卖 / 违禁品交易
+- 泄露国家秘密
+
+对 `illegal` 采用"**宁可误报**"策略（与其它 flag 的"宁松勿严"相反）。学术中立讨论敏感话题**不算** illegal。
+
+### Bug #6：Security gap —— provider content filter 被当 fallback 放行
+
+测试时发现：智谱 GLM 在检测到赌博 / 邪教内容时直接返回 `{"error":{"code":"1301"}}` 不返回 `choices`。原 `ClassificationService.parseResponse` 走到 catch → `fallback()` → 全 false → **违法内容自动 APPROVED**。
+
+防线倒挂。修复：新增 `ClassificationResult.blockedByContentFilter()` 工厂方法（`illegal=true`），`parseResponse` 先检查 `error.code=1301` 或 `contentFilter` 字段非空，命中直接返回；其它上游错误（限流/鉴权）仍走普通 fallback 不误标。
+
+### Bug #7：用户复制消息链接误入库
+
+`discord.com/channels/.../.../...`（右键消息 → 复制链接）经常被用户手滑粘到频道，bot 当作分享收录，污染 `/feed`。
+
+[ChatBot 88d63e0](https://github.com/InvolutionHell/ChatBot/commit/88d63e0)：listener 加 `_SKIP_HOSTS` 静默跳过：
+```
+discord.com / www.discord.com / canary.discord.com / ptb.discord.com
+discord.gg
+discordapp.com / cdn.discordapp.com / media.discordapp.net
+```
+
+匹配精确 host（防 `discord.com.evil.com` 钓鱼），大小写不敏感。静默忽略不 reply，像 bot 没看见。
+
+### 数据清理
+
+这波一起处理的历史记录：
+- 3 条 PENDING_MANUAL（id=2/5/10 arxiv / mmbiz / scholar）→ 手动 APPROVED
+- 1 条 FLAGGED id=4 discord.com → DELETE（屏蔽规则上线后不会再产生）
+- 1 条 FLAGGED id=9 DeepSeek-V4 公告 → 手动 APPROVED（AI 误判 ad，新 prompt 下次不会）
+
+`/feed` 现在显示 5 条 APPROVED。
+
+### 这次的经验
+
+- **产品策略比技术实现更影响落地效果**。白名单 PENDING_MANUAL 架构技术上没毛病，但配合"管理员不看待审队列"的人性 = 99% 提交永远不上架。删一个分支比任何通知系统都见效。
+- **LLM content filter 的 refuse 是强信号，不是 fallback 候选**。provider 自己拒绝 = provider 觉得敏感 = 十有八九真敏感。默认 "fail open" 放行 = 安全防线颠倒。
+- **合规红线要显式列在 prompt 里**。不要指望模型"凭本能"识别法律边界——特别是跨司法辖区（面向中国大陆的内容审核 vs 模型训练数据的欧美语料默认）。每一条法律红线都要明示并举例。
