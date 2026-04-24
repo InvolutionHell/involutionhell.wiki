@@ -151,6 +151,7 @@ Discord 用户不在 `user_accounts` 里。选项：
 - [ ] 域名黑名单机制（目前只有白名单 + AI flag 兜底，没有硬黑）
 - [ ] FLAGGED 邮件改 HTML 样式（当前纯文本）
 - [ ] 把 ChatBot 也加进 docker compose，走容器 DNS 替代 host.docker.internal + iptables hack
+- [ ] buildAdminSummary 的 sample 查询下推到 SQL 层 LIMIT（Copilot PR #19 CR #3），当前全量拉 findPendingForAdmin 再 stream limit，队列 > 100 时考虑重构
 
 ---
 
